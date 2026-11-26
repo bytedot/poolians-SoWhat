@@ -1,0 +1,7 @@
+# Legacy version
+v1/
+
+# Build artifacts (distributed via GitHub Releases)
+*.exe
+*.pdb
+*.obj
