@@ -1,3 +1,22 @@
+// Poolians Assistant (PoolOverlay)
+// Copyright (C) 2026 bytedot (bztg.org)
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// Disclaimer: For educational, research, and offline practice purposes only.
+// Use at your own risk; see README.md / README_EN.md for the full disclaimer.
+//
 // Pool 2D - Poolians 台球轨迹辅助线 v2（外部叠加层）
 // - 只用 ReadProcessMemory 读取游戏，不注入、不写入游戏进程，也不修改任何游戏文件。
 // - 物理预测：把游戏进程中已解密的 game.dll 代码“只读复制”到本程序(32 位)的同一地址，
