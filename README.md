@@ -4,7 +4,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-从 [Releases](https://github.com/bytedot/Poolians-Assistant/releases) 下载并双击 `PoolOverlay.exe` 运行（先开游戏或后开都可以）。进入球桌、出现球杆瞄准时自动显示：
+从 [Releases](https://github.com/bytedot/poolians-SoWhat/releases) 下载并双击 `PoolOverlay.exe` 运行（先开游戏或后开都可以）。进入球桌、出现球杆瞄准时自动显示：
 
 | 图形 | 含义 |
 | --- | --- |

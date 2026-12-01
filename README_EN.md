@@ -4,7 +4,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-Download `PoolOverlay.exe` from [Releases](https://github.com/bytedot/Poolians-Assistant/releases) and double-click to run (it can be launched either before or after starting the game). Once you enter a table and the cue stick appears for aiming, the overlay displays automatically:
+Download `PoolOverlay.exe` from [Releases](https://github.com/bytedot/poolians-SoWhat/releases) and double-click to run (it can be launched either before or after starting the game). Once you enter a table and the cue stick appears for aiming, the overlay displays automatically:
 
 | Visual | Meaning |
 | --- | --- |
