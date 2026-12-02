@@ -1,48 +1,57 @@
-# Pool 2D - Poolians Trajectory Assistant v2 (Native Game Physics Prediction)
+# Poolians Assistant (Pool 2D Trajectory Overlay)
 
 [中文](README.md) | **English**
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Releases](https://img.shields.io/github/v/release/bytedot/poolians-SoWhat)](https://github.com/bytedot/poolians-SoWhat/releases)
 
-Download `PoolOverlay.exe` from [Releases](https://github.com/bytedot/poolians-SoWhat/releases) and double-click to run (it can be launched either before or after starting the game). Once you enter a table and the cue stick appears for aiming, the overlay displays automatically:
+An external trajectory overlay for **Pool 2D (Poolians)** powered by the game's native physics engine. It reads table state exclusively via `ReadProcessMemory`—no DLL injection, no writing to the game process, and no modification of game files.
+
+## Core Features
+
+- **Native Physics Prediction**: Copies the decrypted `game.dll` read-only into the same virtual address in this 32-bit process and runs the game's fixed-point physics stepper (`1/960` s/step) until all balls stop (~15–25 ms per shot).
+- **Full Shot Modeling**: Accurately computes initial velocity and spin for tip offset (English / follow / draw), cue elevation, and automatic obstacle-avoidance cue lifting.
+- **Real-Time & Preview Power**: Predicts live shot power from pullback distance while pulling back the cue; falls back to an adjustable preview power before pullback or in stroke-speed mode.
+- **Smart Visibility & Fallback**: Renders only when the game is foregrounded, the table is visible, and the cue is active. Automatically falls back to an approximate geometric mode (with status shown at the top) if a game update breaks matching or the target address is occupied.
+
+## Usage
+
+1. Download the latest `PoolOverlay.exe` from [Releases](https://github.com/bytedot/poolians-SoWhat/releases).
+2. Double-click to run (either before or after launching the game). The overlay appears automatically when aiming at a table.
+
+### Overlay Legend
 
 | Visual | Meaning |
 | --- | --- |
-| Solid white line + white circle | Cue ball path to the first object ball; the white circle marks the cue ball position at impact |
-| Solid yellow line + dashed circle | Full trajectory of the first object ball (including cushion rebounds and spin-induced curve) and its resting position |
-| Dashed blue line + dashed circle | Full post-collision cue ball path (including English / follow / draw effects) and its resting position |
-| Green circle | Pockets where any ball will drop (including carom / secondary balls knocked in) |
-| Top status text | Current preview shot power |
+| Solid white line + white circle | Cue ball path to the first object ball; the circle marks cue ball position at impact |
+| Solid yellow line + dashed circle | Full path of the first object ball (including cushion rebounds and spin curve) and resting position |
+| Dashed blue line + dashed circle | Post-collision cue ball path (including English / follow / draw) and resting position |
+| Green circle | Pockets where any ball is predicted to drop (including secondary carom balls) |
+| Top status text | Current power: live pullback power while pulling back, otherwise preview power |
 
-- **F8**: Show / hide overlay; **F9 / F10**: Decrease / increase preview power by 5% (20%–100% presets are also available in the system tray menu)
-- **System tray menu**: Toggle exact native physics simulation, show full trajectories for secondary struck balls, set preview power, and exit
-- Automatically hides when the game is not in the foreground, while balls are moving, or when no cue stick is active
+### Hotkeys & Tray Menu
 
-## How Precision Works
-- Predictions directly invoke the **game's own physics code**: this 32-bit process makes a read-only copy of the decrypted `game.dll` from the game process into the same virtual address inside its own address space, and runs the game's fixed-point physics stepper (`1/960` s per step) from the live fixed-point table snapshot until all balls come to rest.
-- Tip offset (English / spin) and cue elevation angle are converted into initial cue ball linear and angular velocities using the exact same formulas and clamping limits as the game's shot builder.
-- **Verification**: Replayed against 4 recorded real shots (center ball, side spin, draw, and elevated cue). Final resting coordinates of all 16 balls matched the game **bit-for-bit (0 error)**, with identical pocketed balls; a full simulation takes roughly 15–25 ms.
+- **F8**: Toggle overlay visibility
+- **F9 / F10**: Adjust preview power −/+ 5% (default `100%`; `20%–100%` presets also available in the tray menu)
+- **System tray menu**: Toggle exact physics simulation, show full paths for other struck balls (enabled by default), choose preview power, or exit
+- **Status tooltip**: Hover over the tray icon to check status (waiting for game / locating table / connected, etc.)
 
-## The Only Unknown: Shot Power
-In-game shot power is determined by the cue stroke velocity at the moment of release (max `4.09 m/s`, break shot `4.59 m/s`) and cannot be known beforehand. Therefore, the overlay displays the outcome for the selected **preview power**; the closer your actual stroke matches the preview power, the more accurate the prediction.
-
-## Safety & Limitations
-- Uses `ReadProcessMemory` exclusively—no DLL injection, no writing to the game process, and no modification of any game files.
-- Physics function offsets target the current game version. If a game update breaks signature matching, the overlay automatically falls back to an approximate geometric mode (the reason is displayed at the top).
-- If the address range required by the game module happens to be occupied in this process, it also falls back to approximate mode (restarting `PoolOverlay.exe` usually resolves this).
-- `F9` and `F10` are registered as global hotkeys while running, so other applications will not receive those keys during that time.
-- Intended only for practice / solo tables; using assistant tools in online matches may violate the game's rules.
+> **Power Note**: In pullback mode, pulling back to ~53% (~60% on break) already reaches maximum power (`4.09 m/s`; break `4.59 m/s`), and the overlay updates live to match the exact release outcome. In stroke-speed mode, release speed cannot be known ahead of time, so preview power is used.
 
 ## Building from Source
+
 Run `build.bat` (uses Windows' built-in .NET Framework 4 compiler `csc.exe`) to compile the 32-bit `PoolOverlay.exe`.
 
-## Disclaimer
-- This project is provided **strictly for educational, research, and personal offline practice purposes**. It must not be used to gain an unfair advantage in competitive play, for commercial purposes, or in any manner that violates applicable laws or regulations.
-- Using this tool in online or multiplayer matches may violate the game's Terms of Service (ToS) or anti-cheat policies and may result in account suspension or other penalties. **You assume full responsibility and all risks associated with using this software**; the author disclaims any direct or indirect liability.
-- This project is not affiliated with, endorsed by, or associated with Poolians / Pool 2D or its developers/publishers. All game names, module names, trademarks, and copyrights belong to their respective owners.
-- This software is provided **"AS IS"**, without warranty of any kind, express or implied (see Sections 15–16 of [LICENSE](LICENSE)).
+## Notes & Disclaimer
+
+- `F9` and `F10` are registered as global hotkeys while running and will not be received by other applications.
+- If the overlay falls back to approximate mode due to an address conflict, restarting `PoolOverlay.exe` usually resolves it.
+- Provided **strictly for educational, research, and personal offline practice purposes**. Using assistant tools in online matches may violate the game's Terms of Service (ToS) or anti-cheat policies and risk account penalties; **you assume all risks and responsibilities**.
+- Not affiliated with or endorsed by Poolians / Pool 2D or its developers/publishers. All trademarks and copyrights belong to their respective owners.
+- Provided **"AS IS"**, without warranty of any kind (see Sections 15–16 of [LICENSE](LICENSE)).
 
 ## Copyright & License
+
 Copyright © 2026 bytedot (bztg.org)
 
-This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. You are free to use, study, modify, and redistribute this software under the terms of the GPL-3.0, provided that any modified or derivative works are also licensed under GPL-3.0 and retain the original copyright and license notices. See the [LICENSE](LICENSE) file for the full text.
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for details.

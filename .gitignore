@@ -1,5 +1,6 @@
-# Legacy version
+# Legacy versions
 v1/
+v2/
 
 # Build artifacts (distributed via GitHub Releases)
 *.exe
