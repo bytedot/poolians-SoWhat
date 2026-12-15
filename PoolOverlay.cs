@@ -17,7 +17,8 @@
 // Disclaimer: For educational, research, and offline practice purposes only.
 // Use at your own risk; see README.md / README_EN.md for the full disclaimer.
 //
-// Pool 2D - Poolians 台球轨迹辅助线 v3（外部叠加层）
+// Pool 2D - Poolians 台球轨迹辅助线 v4.0.0（外部叠加层）
+// v4.0.0（2026-12-15）：选球击球模式——选定目标球后自动搜索最佳进球路线，按快捷键自动出杆（见 AutoShot.cs；仅限单人练习桌）。
 // v3（2026-12-01）：适配 2026-11-30 游戏更新（不再依赖类名/固定偏移）、按新版出杆代码重写击球模型（抬杆/避障抬杆）、
 //                   拉杆时按实际力度预测、只在球桌画面可见时绘制。
 // - 只用 ReadProcessMemory 读取游戏，不注入、不写入游戏进程，也不修改任何游戏文件。
@@ -115,6 +116,21 @@ namespace PoolOverlay
         [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref POINT ptDst, ref SIZE size, IntPtr src, ref POINT ptSrc, int key, ref BLEND blend, int flags);
         [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+        [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+        [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int idx, int v);
+        [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public int dx, dy; public uint data, flags, time; public IntPtr extra; }
+        [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, ref INPUT i, int size);
+        public delegate IntPtr HookProc(int code, IntPtr wp, IntPtr lp);
+        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int id, HookProc p, IntPtr mod, uint tid);
+        [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr h);
+        [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr wp, IntPtr lp);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string n);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] public static extern IntPtr GetProcAddress(IntPtr h, string n);
+        [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
+        [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint ms);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int v);
     }
@@ -259,6 +275,11 @@ namespace PoolOverlay
         public float Elev, Hx, Hy, Hz, Gap, BallR, SpinFactor, MaxSpeed, Lift, Pull;
         public int CueMode;                // 出杆方式：0 = 推杆速度决定力度，非 0 = 拉杆距离决定力度
         public bool HasShotInputs;
+        // 选球击球模式用到的杆位数据
+        public double Yaw;                 // 杆头 -> 杆尾的水平角度
+        public float Cx, Cy, Cz, E0, EMax, EUser, PullPerPx;
+        public bool AutoElev;
+        public int TableState;             // 0 = 等待击球，2 = 球在滚动
     }
 
     class GameReader : IDisposable
@@ -275,6 +296,7 @@ namespace PoolOverlay
         public int ScanCount, InvalidCount, FailCount;
         uint ptrApp; DateTime ptrRefresh = DateTime.MinValue;
         uint[] ptrBall = new uint[0], ptrNode, ptrEnt; int[] ptrNum; float[] ptrRad;
+        public ulong BodySig;                 // 球/刚体对象的指纹：重新摆球后对象会重建，物理引擎需要跟着重建
         byte[] lastCue; uint lastCueObj; DateTime lastCueOk = DateTime.MinValue;
         volatile bool scanning;
         DateTime nextScan = DateTime.MinValue;
@@ -490,6 +512,11 @@ namespace PoolOverlay
                     if (bl == 0 || !InGame(m.U32(bl))) { ptrBall[i] = 0; continue; }
                     ptrNode[i] = m.U32(bl + 0x28); ptrEnt[i] = m.U32(bl + 0x30); ptrNum[i] = (int)m.U32(bl + 0x3c); ptrRad[i] = m.F32(bl + 0x40);
                 }
+                ulong bs = 14695981039346656037UL;
+                for (int i = 0; i < cnt; i++) { bs = (bs ^ ptrBall[i]) * 1099511628211UL; if (ptrBall[i] != 0) bs = (bs ^ m.U32(ptrBall[i] + 0x78)) * 1099511628211UL; }
+                uint bv0 = m.U32(app + 0x2098), bv1 = m.U32(app + 0x209c); byte[] bv = bv1 > bv0 && bv1 - bv0 <= 256 ? m.Bytes(bv0, (int)(bv1 - bv0)) : null;
+                if (bv != null) foreach (byte x1 in bv) bs = (bs ^ x1) * 1099511628211UL;
+                BodySig = bs;
                 ptrApp = app; ptrRefresh = DateTime.Now.AddSeconds(2);
             }
             int n = ptrBall.Length;
@@ -558,6 +585,10 @@ namespace PoolOverlay
                     s.Lift = BitConverter.ToSingle(c, 0x8c);           // 避障时杆头额外抬高的量
                     s.CueMode = m.I32(cm + 0x258);                     // 外层对象 +0x270
                     s.SpinFactor = m.F32(app + 0x1ff4);
+                    s.Yaw = BitConverter.ToSingle(c, 0x54); s.EUser = BitConverter.ToSingle(c, 0x5c); s.E0 = BitConverter.ToSingle(c, 0x68); s.EMax = BitConverter.ToSingle(c, 0x6c);
+                    s.Cx = BitConverter.ToSingle(c, 0x10); s.Cy = BitConverter.ToSingle(c, 0x14); s.Cz = BitConverter.ToSingle(c, 0x18);
+                    s.AutoElev = c[0xc8] != 0;
+                    s.PullPerPx = BitConverter.ToSingle(c, 0x7c) * m.F32(app + 0xb4);   // 鼠标每移动 1 像素对应的拉杆距离
                     bool brk = m.U8(m.U32(app + 0x370) + 0x366) != 0;
                     int ms = m.I32(app + OffW + (brk ? 0x48u : 0x4cu));
                     s.MaxSpeed = (float)(ms / Cfg.Q - 0.01);
@@ -566,8 +597,94 @@ namespace PoolOverlay
                                       && !float.IsNaN(s.Lift) && Math.Abs(s.Lift) < 0.5f && s.Pull >= 0 && s.Pull < 2f;
                 }
             }
+            s.TableState = m.I32(app + 0x1fec);
             s.Ok = s.Cue != null;
             return s;
+        }
+
+        public int TableState() { Mem m = M; return m == null || App == 0 ? -1 : m.I32(App + 0x1fec); }
+        public void ForceRefresh() { ptrRefresh = DateTime.MinValue; }
+
+        // 是否为单人练习桌：对局记录 [app+0x30c] 的 +0x10 是人数，+0x24/+0x34 是两个席位的玩家 ID。
+        // 游戏自己也用“两个席位都是自己”来识别练习局；本地玩家、练习机器人用固定的负数 ID。
+        // 只要有一项不确定就返回 false。
+        public bool SoloTable(out string why)
+        {
+            why = "选球击球模式只能在单人练习桌上使用";
+            Mem m = M; uint app = App;
+            if (m == null || app == 0) { why = "未连接到球桌"; return false; }
+            uint sess = m.U32(app + 0x30c), me = m.U32(app + 0x290);
+            byte[] b = sess < 0x10000 ? null : m.Bytes(sess, 0x40);
+            if (b == null || me < 0x10000 || m.U8(app + 0x2001) != 0) return false;
+            int myId = m.I32(me + 0x10), n = b[0x10];
+            if (myId <= 0 || n != 2) return false;
+            for (int i = 0; i < n; i++)
+            {
+                int id = BitConverter.ToInt32(b, 0x24 + 0x10 * i);
+                bool local = id >= -29 && id <= -23, robot = id >= -20 && id <= -15;   // 不含金币机器人(-14)
+                if (id != myId && !local && !robot) return false;
+            }
+            why = ""; return true;
+        }
+
+        // 击球时的球位（手中球以画面位置为准）
+        public static int[] ShotPos(GameState s, out int cueIdx)
+        {
+            cueIdx = s.SnapNums == null ? -1 : Array.IndexOf(s.SnapNums, 0);
+            if (cueIdx < 0 || s.SnapPos == null) return null;
+            int[] pos = s.SnapPos;
+            if (s.Cue != null)
+            {
+                double sx = pos[3 * cueIdx] / Cfg.Q, sz = pos[3 * cueIdx + 2] / Cfg.Q;
+                if (Math.Abs(sx - s.Cue.P.X) > 0.002 || Math.Abs(sz - s.Cue.P.Z) > 0.002)
+                {
+                    // 正在摆放手中球：用画面中的母球位置
+                    pos = (int[])pos.Clone();
+                    pos[3 * cueIdx] = (int)Math.Round(s.Cue.P.X * Cfg.Q);
+                    pos[3 * cueIdx + 2] = (int)Math.Round(s.Cue.P.Z * Cfg.Q);
+                }
+            }
+            return pos;
+        }
+
+        public static string PosKey(GameState s)
+        {
+            int ci; int[] pos = ShotPos(s, out ci); if (pos == null) return "-";
+            ulong h = 14695981039346656037UL; foreach (int x in pos) h = (h ^ (uint)x) * 1099511628211UL;
+            return h.ToString("x");
+        }
+
+        public CueAvoid MakeAvoid(GameState s)
+        {
+            Mem m = M; uint W = App + OffW; var segs = new List<double[]>();
+            uint c0 = m.U32(W + 0xa28), c1 = m.U32(W + 0xa2c);
+            for (uint p = c0; p < c1 && segs.Count < 200; p += 4)
+            {
+                byte[] b = m.Bytes(m.U32(p) + 4, 108); if (b == null) return null;
+                for (int k = 0; k < 3; k++)
+                {
+                    var q = new double[9]; for (int i = 0; i < 9; i++) q[i] = BitConverter.ToInt32(b, 36 * k + 4 * i) / Cfg.Q;
+                    segs.Add(new[] { q[0], q[2], q[3], q[5], q[6], q[8] });
+                }
+            }
+            double hl = m.I32(W + 0x20) / Cfg.Q + 0.036, hw = m.I32(W + 0x24) / Cfg.Q + 0.036;
+            segs.Add(new[] { -hw, hl, hw, hl, 0, -1.0 }); segs.Add(new[] { -hw, -hl, hw, -hl, 0, 1.0 });
+            segs.Add(new[] { -hw, -hl, -hw, hl, 1.0, 0 }); segs.Add(new[] { hw, -hl, hw, hl, -1.0, 0 });
+            var bx = new List<double>(); var by = new List<double>(); var bz = new List<double>();
+            foreach (var b in s.Balls) if (b.Num != 0) { bx.Add(b.P.X); by.Add(b.Y); bz.Add(b.P.Z); }
+            return new CueAvoid
+            {
+                Segs = segs.ToArray(), Bx = bx.ToArray(), By = by.ToArray(), Bz = bz.ToArray(), Cx = s.Cx, Cy = s.Cy, Cz = s.Cz,
+                R = s.BallR, E0 = s.E0, EMax = s.EMax, EUser = s.EUser, Hx = s.Hx, Hy = s.Hy, Hz = s.Hz, Auto = s.AutoElev
+            };
+        }
+
+        public Planner.Job MakeJob(GameState s, int target)
+        {
+            int ci; int[] pos = ShotPos(s, out ci);
+            if (!s.HasShotInputs || pos == null || target < 0 || target == ci || s.PullPerPx <= 0) return null;
+            var av = MakeAvoid(s); if (av == null) return null;
+            return new Planner.Job { Pos = pos, Quat = s.SnapQuat, Nums = s.SnapNums, CueIdx = ci, Target = target, Avoid = av, R = s.BallR, Gap = s.Gap, Spin = s.SpinFactor, MaxSpeed = s.MaxSpeed, KStep = 8.0 * s.PullPerPx, PosKey = PosKey(s) };
         }
 
         public void Dispose() { Detach(""); }
@@ -633,7 +750,7 @@ namespace PoolOverlay
         public double Ms;
     }
 
-    sealed class NativePhysics : IDisposable
+    sealed unsafe partial class NativePhysics : IDisposable
     {
         // 物理步进函数、速度限幅函数、运行库导入槽位都按特征自动定位，不再写死某个游戏版本的偏移
         const string CRT_NEW = "??2@YAPAXI@Z", CRT_DEL = "??3@YAXPAX@Z", CRT_MOVE = "memmove", CRT_LENERR = "?_Xlength_error@std@@YAXPBD@Z";
@@ -673,7 +790,7 @@ namespace PoolOverlay
         byte[][] bodyTemplate;      // CBall 顺序
         int[] stepOrderToBall;      // 游戏物理向量顺序 -> CBall 下标
         public float[,] PocketPos = new float[6, 2];
-        public uint WorldApp;
+        public uint WorldApp; public ulong WorldSig;
 
         static IntPtr P(uint a) { return new IntPtr(unchecked((int)a)); }
 
@@ -862,9 +979,14 @@ namespace PoolOverlay
                 dDel = delegate (IntPtr p) { if (p != IntPtr.Zero) Marshal.FreeHGlobal(p); };
                 dMove = delegate (IntPtr d, IntPtr s, UIntPtr n) { Native.MoveMemory(d, s, n); return d; };
                 dLen = delegate (IntPtr msg) { };
-                PatchSlots(gBase, slots, CRT_NEW, Marshal.GetFunctionPointerForDelegate(dNew).ToInt32());
-                PatchSlots(gBase, slots, CRT_DEL, Marshal.GetFunctionPointerForDelegate(dDel).ToInt32());
-                PatchSlots(gBase, slots, CRT_MOVE, Marshal.GetFunctionPointerForDelegate(dMove).ToInt32());
+                // 优先直接用系统 msvcrt 的同约定函数（省去原生/托管切换，且线程安全），取不到再用托管实现
+                IntPtr crt = Native.GetModuleHandle("msvcrt.dll");
+                IntPtr fNew = Native.GetProcAddress(crt, "malloc"), fDel = Native.GetProcAddress(crt, "free"), fMove = Native.GetProcAddress(crt, "memmove");
+                if (crt == IntPtr.Zero || fNew == IntPtr.Zero || fDel == IntPtr.Zero || fMove == IntPtr.Zero)
+                { fNew = Marshal.GetFunctionPointerForDelegate(dNew); fDel = Marshal.GetFunctionPointerForDelegate(dDel); fMove = Marshal.GetFunctionPointerForDelegate(dMove); }
+                PatchSlots(gBase, slots, CRT_NEW, fNew.ToInt32());
+                PatchSlots(gBase, slots, CRT_DEL, fDel.ToInt32());
+                PatchSlots(gBase, slots, CRT_MOVE, fMove.ToInt32());
                 PatchSlots(gBase, slots, CRT_LENERR, Marshal.GetFunctionPointerForDelegate(dLen).ToInt32());
                 // 调用桩：cdecl(arg1, arg2) -> 设置 EBX/EAX 后调用游戏函数
                 thunks = Native.VirtualAlloc(IntPtr.Zero, (UIntPtr)0x1000u, 0x3000, 0x40);
@@ -1266,10 +1388,10 @@ namespace PoolOverlay
     class OverlayForm : Form
     {
         const int WS_EX_LAYERED = 0x80000, WS_EX_TRANSPARENT = 0x20, WS_EX_TOPMOST = 0x8, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000;
-        const int HK_TOGGLE = 1, HK_PWR_DOWN = 2, HK_PWR_UP = 3;
+        const int HK_TOGGLE = 1, HK_PWR_DOWN = 2, HK_PWR_UP = 3, HK_SELECT = 4, HK_FIRE = 5;
         readonly GameReader reader = new GameReader();
         readonly NativePhysics engine = new NativePhysics();
-        Predictor predictor;
+        Predictor predictor; Planner planner; AutoShooter shooter;
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         readonly NotifyIcon tray = new NotifyIcon();
         ToolStripMenuItem miShow, miExact;
@@ -1317,6 +1439,9 @@ namespace PoolOverlay
             }
             menu.Items.Add(miP);
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("选球模式 (F6)", null, delegate { SelectKey(); }));
+            menu.Items.Add(new ToolStripMenuItem("执行选定的击球 (F7)", null, delegate { FireKey(); }));
+            menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(new ToolStripMenuItem("退出", null, delegate { Close(); }));
             tray.ContextMenuStrip = menu;
             tray.Icon = MakeIcon();
@@ -1341,11 +1466,12 @@ namespace PoolOverlay
             Native.RegisterHotKey(Handle, HK_TOGGLE, 0, (uint)Keys.F8);
             Native.RegisterHotKey(Handle, HK_PWR_DOWN, 0, (uint)Keys.F9);
             Native.RegisterHotKey(Handle, HK_PWR_UP, 0, (uint)Keys.F10);
+            bool hk = Native.RegisterHotKey(Handle, HK_SELECT, 0x4000, (uint)Keys.F6) & Native.RegisterHotKey(Handle, HK_FIRE, 0x4000, (uint)Keys.F7);
             screenDC = Native.GetDC(IntPtr.Zero);
             memDC = Native.CreateCompatibleDC(screenDC);
-            predictor = new Predictor(engine);
+            predictor = new Predictor(engine); planner = new Planner(engine); shooter = new AutoShooter(reader, planner);
             timer.Start();
-            tray.ShowBalloonTip(3000, "台球轨迹辅助线 v3", "已启动。瞄准时显示由游戏原生物理精确模拟的轨迹（含加塞、杆角）。拉杆时按实际力度预测；未拉杆时用预览力度（F9/F10 调整），F8 显示/隐藏。", ToolTipIcon.Info);
+            tray.ShowBalloonTip(3000, "台球轨迹辅助线 v4.0.0", "已启动。F6 选球并计算最佳进球路线，F7 自动出杆（仅限单人练习桌）。F9/F10 调预览力度，F8 显示/隐藏。" + (hk ? "" : "注意：F6/F7 被其他程序占用，请改用托盘菜单。"), ToolTipIcon.Info);
         }
 
         protected override void WndProc(ref Message m)
@@ -1356,15 +1482,21 @@ namespace PoolOverlay
                 if (id == HK_TOGGLE) Toggle();
                 else if (id == HK_PWR_DOWN) SetPower(Math.Max(10, powerPct - 5));
                 else if (id == HK_PWR_UP) SetPower(Math.Min(100, powerPct + 5));
+                else if (id == HK_SELECT) SelectKey();
+                else if (id == HK_FIRE) FireKey();
             }
+            else if (m.Msg == 0x21) { m.Result = (IntPtr)3; return; }                  // 点击叠加层时不抢走游戏的焦点
+            else if (m.Msg == 0x201 && mode == AutoMode.Select) { int lp = m.LParam.ToInt32(); PickAt((short)(lp & 0xffff), (short)(lp >> 16)); return; }
+            else if (m.Msg == 0x204 && mode == AutoMode.Select) { SetMode(AutoMode.Off); return; }
             base.WndProc(ref m);
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             timer.Stop();
-            Native.UnregisterHotKey(Handle, HK_TOGGLE); Native.UnregisterHotKey(Handle, HK_PWR_DOWN); Native.UnregisterHotKey(Handle, HK_PWR_UP);
+            Native.UnregisterHotKey(Handle, HK_TOGGLE); Native.UnregisterHotKey(Handle, HK_PWR_DOWN); Native.UnregisterHotKey(Handle, HK_PWR_UP); Native.UnregisterHotKey(Handle, HK_SELECT); Native.UnregisterHotKey(Handle, HK_FIRE);
             tray.Visible = false; tray.Dispose();
+            if (shooter != null) shooter.RemoveHook();
             if (predictor != null) predictor.Dispose();
             FreeCanvas();
             if (memDC != IntPtr.Zero) Native.DeleteDC(memDC);
@@ -1421,7 +1553,8 @@ namespace PoolOverlay
         void EnsureEngine()
         {
             if (!useExact || reader.M == null || reader.App == 0 || reader.GameDllBase == 0) return;
-            if (engine.Ready && engine.Base == reader.GameDllBase && engine.WorldApp == reader.App && engine.HasWorld) return;
+            if (engine.Ready && engine.Base == reader.GameDllBase && engine.WorldApp == reader.App && engine.WorldSig == reader.BodySig && engine.HasWorld) return;
+            if (engine.HasWorld && engine.WorldSig != reader.BodySig) nextEngineTry = DateTime.MinValue;   // 重新摆球后立即重建
             if (DateTime.Now < nextEngineTry) return;
             nextEngineTry = DateTime.Now.AddSeconds(3);
             if (!engine.Ready || engine.Base != reader.GameDllBase)
@@ -1429,26 +1562,15 @@ namespace PoolOverlay
                 if (!engine.Attach(reader.M, reader.GameDllBase, reader.GameDllSize, reader.Modules)) { engineNote = "精确模拟不可用：" + engine.Error; return; }
             }
             if (!engine.BuildWorld(reader.M, reader.App, reader)) { engineNote = "精确模拟：读取球桌数据失败"; return; }
+            engine.WorldSig = reader.BodySig;
             engineNote = "";
         }
 
         PhysInput MakeInput(GameState s)
         {
             if (!s.HasShotInputs || s.SnapN == 0 || s.SnapN != engine.BodyCount) return null;
-            int cueIdx = Array.IndexOf(s.SnapNums, 0);
-            if (cueIdx < 0) return null;
-            int[] pos = s.SnapPos;
-            if (s.Cue != null)
-            {
-                double sx = pos[3 * cueIdx] / Cfg.Q, sz = pos[3 * cueIdx + 2] / Cfg.Q;
-                if (Math.Abs(sx - s.Cue.P.X) > 0.002 || Math.Abs(sz - s.Cue.P.Z) > 0.002)
-                {
-                    // 正在摆放手中球：用画面中的母球位置
-                    pos = (int[])pos.Clone();
-                    pos[3 * cueIdx] = (int)Math.Round(s.Cue.P.X * Cfg.Q);
-                    pos[3 * cueIdx + 2] = (int)Math.Round(s.Cue.P.Z * Cfg.Q);
-                }
-            }
+            int cueIdx; int[] pos = GameReader.ShotPos(s, out cueIdx);
+            if (pos == null) return null;
             var inp = new PhysInput { N = s.SnapN, Pos = pos, Quat = s.SnapQuat, CueIndex = cueIdx, Nums = s.SnapNums };
             float speed = s.MaxSpeed * powerPct / 100f;
             livePower = false;
@@ -1502,6 +1624,13 @@ namespace PoolOverlay
 
         void OnTick()
         {
+            // 自动出杆期间由出杆线程独占读取，界面保持不变
+            if (mode == AutoMode.Firing && fireStarted)
+            {
+                if (shooter.Busy) return;
+                shooter.RemoveHook();
+                Flash(shooter.Message, 5); SetMode(AutoMode.Off);
+            }
             int fgPid0 = 0;
             Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out fgPid0);
             bool gameFg = reader.M != null && (fgPid0 == reader.M.Pid || fgPid0 == myPid);
@@ -1522,6 +1651,7 @@ namespace PoolOverlay
                 // 快速判断：游戏不在前台/未开启时不做任何读取
                 if (!enabled || reader.App == 0 || !gameFg)
                 {
+                    if (mode == AutoMode.Firing) { SetMode(AutoMode.Off); Notice("已取消自动出杆：游戏窗口不在前台", 4); }
                     if (shownSomething) { Present(Point.Empty, false); shownSomething = false; lastSig = null; }
                     timer.Interval = 60;
                     return;
@@ -1545,7 +1675,8 @@ namespace PoolOverlay
                 }
                 catch { }
             }
-            EnsureEngine();
+            if (mode != AutoMode.Planning) EnsureEngine();
+            StepAuto(s);
 
             bool show = enabled && s.Ok && s.CueVisible;
             if (Program.Debug && DateTime.Now >= nextTickLog)
@@ -1584,6 +1715,7 @@ namespace PoolOverlay
             }
             if (!show)
             {
+                if (mode == AutoMode.Firing) { SetMode(AutoMode.Off); Notice("已取消自动出杆：没有可用的球杆", 4); }
                 if (shownSomething) { Present(Point.Empty, false); shownSomething = false; lastSig = null; }
                 return;
             }
@@ -1605,18 +1737,24 @@ namespace PoolOverlay
             Native.ClientToScreen(render, ref origin);
             Point scr = new Point(origin.X + s.VpL, origin.Y + s.VpT);
 
-            string sig = Signature(s, scr) + (sim != null ? sim.Key.GetHashCode().ToString() + sim.Steps : "x") + powerPct + exact + engineNote + showOthers;
+            string sig = Signature(s, scr) + (sim != null ? sim.Key.GetHashCode().ToString() + sim.Steps : "x") + powerPct + exact + engineNote + showOthers + AutoSig(s, scr);
             if (sig == lastSig) return;
             lastSig = sig;
 
             EnsureCanvas(s.VpW, s.VpH);
             g.Clear(Color.Transparent);
             cur = s;
-            if (exact && sim != null) DrawSim(s, sim);
-            else DrawPrediction(s);
-            DrawInfo(s, exact && sim != null);
+            if (mode != AutoMode.Off) DrawAuto(s);
+            else
+            {
+                if (exact && sim != null) DrawSim(s, sim);
+                else DrawPrediction(s);
+                DrawInfo(s, exact && sim != null);
+            }
+            if (flash.Length > 0) DrawText(flash, 0.045f, Color.FromArgb(255, 255, 214, 64));
             Present(scr, true);
             shownSomething = true;
+            if (mode == AutoMode.Firing && !fireStarted) { fireStarted = true; shooter.Start(plan); }
             if (Program.Debug)
             {
                 nextDump = DateTime.Now.AddMilliseconds(400);
@@ -1800,14 +1938,146 @@ namespace PoolOverlay
         {
             string txt = exact ? (livePower ? string.Format("力度 {0}%（按拉杆距离）", livePct) : string.Format("预览力度 {0}%  (F9/F10)", powerPct))
                                : (engineNote.Length > 0 ? engineNote : "近似模式");
+            DrawText(txt, 0.012f, Color.FromArgb(230, 255, 255, 255));
+        }
+
+        void DrawText(string txt, float yFrac, Color col)
+        {
             float fs = Math.Max(11f, cur.VpH / 75f);
             using (var f = new Font("Microsoft YaHei UI", fs, FontStyle.Bold, GraphicsUnit.Pixel))
             {
                 var sz = g.MeasureString(txt, f);
-                var pt = new PointF(cur.VpW * 0.47f - sz.Width / 2, cur.VpH * 0.012f);
+                var pt = new PointF(cur.VpW * 0.47f - sz.Width / 2, cur.VpH * yFrac);
                 using (var b = new SolidBrush(Color.FromArgb(150, 0, 0, 0))) g.DrawString(txt, f, b, pt.X + 1.5f, pt.Y + 1.5f);
-                using (var b = new SolidBrush(Color.FromArgb(230, 255, 255, 255))) g.DrawString(txt, f, b, pt);
+                using (var b = new SolidBrush(col)) g.DrawString(txt, f, b, pt);
             }
+        }
+
+        // ------------------------------------------------------------------
+        // 选球击球模式
+        // ------------------------------------------------------------------
+        enum AutoMode { Off, Select, Planning, Ready, Firing }
+        AutoMode mode = AutoMode.Off; bool fireStarted;
+        ShotPlan plan; Planner.Job job; int hover = -1;
+        volatile ShotPlan planOut; volatile bool planDone;
+        string flash = ""; DateTime flashUntil;
+
+        void Flash(string t, double sec) { flash = t; flashUntil = DateTime.Now.AddSeconds(sec); lastSig = null; AutoShooter.Log("MSG " + t); }
+
+        // 快捷键的提示：辅助线画面没在显示时（没有球杆、不在球桌）改用托盘气泡，避免按了没反应
+        void Notice(string t, double sec) { Flash(t, sec); if (!shownSomething) tray.ShowBalloonTip(2500, "台球轨迹辅助线", t, ToolTipIcon.Info); }
+
+        void SetMode(AutoMode m)
+        {
+            if (mode == AutoMode.Planning && m != AutoMode.Ready && job != null) job.Cancel = true;
+            mode = m; hover = -1; fireStarted = false; lastSig = null;
+            if (m == AutoMode.Off || m == AutoMode.Select) plan = null;
+            // 选球时叠加层接收鼠标点击，其他时候完全穿透
+            int ex = Native.GetWindowLong(Handle, -20);
+            Native.SetWindowLong(Handle, -20, m == AutoMode.Select ? ex & ~WS_EX_TRANSPARENT : ex | WS_EX_TRANSPARENT);
+            Cursor = m == AutoMode.Select ? Cursors.Hand : Cursors.Default;
+        }
+
+        void SelectKey()
+        {
+            if (mode == AutoMode.Firing) return;
+            if (mode == AutoMode.Select) { SetMode(AutoMode.Off); return; }
+            string why;
+            if (!enabled) Toggle();
+            if (!reader.SoloTable(out why)) { SetMode(AutoMode.Off); Notice(why, 4); return; }
+            GameState s = reader.Read();
+            if (!s.Ok || s.TableState != 0 || !s.CueVisible) { SetMode(AutoMode.Off); Notice(s.Ok && s.TableState == 2 ? "球还在滚动，停稳后再选球" : "还没出现球杆（如需要请先摆好母球）", 3); return; }
+            if (!engine.Ready || !engine.HasWorld) { Notice("物理引擎未就绪，无法计算路线", 4); return; }
+            flash = ""; reader.ForceRefresh(); SetMode(AutoMode.Select);
+        }
+
+        void FireKey()
+        {
+            if (mode == AutoMode.Ready && plan != null) { mode = AutoMode.Firing; fireStarted = false; lastSig = null; }
+            else if (mode == AutoMode.Planning) Flash("正在计算路线，请稍候", 2);
+            else if (mode != AutoMode.Firing) Notice("请先按 F6 选择目标球", 3);
+        }
+
+        int BallAt(GameState s, double x, double y)
+        {
+            cur = s; int best = -1; double bd = s.R * PxPerUnit() * 1.7;
+            if (s.SnapNums == null) return -1;
+            foreach (var b in s.Balls)
+            {
+                if (b.Num == 0 || !b.OnTable) continue;
+                double d = Dist(W2S(b.P), new PointF((float)x, (float)y));
+                if (d < bd) { bd = d; best = Array.IndexOf(s.SnapNums, b.Num); }
+            }
+            return best;
+        }
+
+        void PickAt(int x, int y)
+        {
+            GameState s = reader.Read(); if (!s.Ok) return;
+            int t = BallAt(s, x, y); if (t < 0) return;
+            EnsureEngine();
+            if (s.CueMode == 0) { SetMode(AutoMode.Off); Flash("当前出杆方式按推杆速度决定力度，不支持自动出杆", 4); return; }
+            job = reader.MakeJob(s, t);
+            if (job == null || engine.BodyCount != s.SnapN) { Flash("读取球桌数据失败，请重试", 3); return; }
+            SetMode(AutoMode.Planning); planDone = false; planOut = null;
+            var jb = job;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ShotPlan r = null; try { r = planner.Run(jb); } catch (Exception e) { AutoShooter.Log("PLAN ERROR " + e); }
+                if (jb == job && !jb.Cancel) { planOut = r; planDone = true; }
+            });
+        }
+
+        void StepAuto(GameState s)
+        {
+            if (flash.Length > 0 && DateTime.Now > flashUntil) { flash = ""; lastSig = null; }
+            if (mode == AutoMode.Off || mode == AutoMode.Firing || !s.Ok) return;
+            if (s.TableState == 2) { SetMode(AutoMode.Off); return; }
+            if (mode == AutoMode.Select)
+            {
+                var o = new Native.POINT(0, 0); Native.POINT c; Native.GetCursorPos(out c);
+                if (s.Render != IntPtr.Zero && Native.ClientToScreen(s.Render, ref o)) hover = BallAt(s, c.X - o.X - s.VpL, c.Y - o.Y - s.VpT);
+            }
+            else if (mode == AutoMode.Planning && planDone)
+            {
+                plan = planOut; planDone = false;
+                if (plan == null) { int num = job.Nums[job.Target]; SetMode(AutoMode.Select); Flash(num + " 号球没有找到能进的路线，请换一颗", 5); }
+                else
+                {
+                    AutoShooter.Log(string.Format("PLAN ball={0} pocket={1} k={2}/{3} speed={4:F2} yaw={5:F5} window={6:F5} score={7:F1} kind={8} tested={9} ms={10:F0}", plan.TargetNum, plan.Pocket, plan.K, plan.KMax, plan.Speed, plan.Yaw, plan.Window, plan.Score, plan.Kind, plan.Tested, plan.Ms));
+                    SetMode(AutoMode.Ready);
+                }
+            }
+            if (mode == AutoMode.Ready && GameReader.PosKey(s) != plan.PosKey) { SetMode(AutoMode.Off); Flash("球的位置已变化，请重新选球", 3); }
+        }
+
+        string AutoSig(GameState s, Point scr) { return "|" + mode + hover + flash + (plan != null ? plan.Yaw.ToString("R") + plan.K : ""); }
+
+        void DrawAuto(GameState s)
+        {
+            float ppu = PxPerUnit(), rpx = (float)(s.R * ppu), lw = Math.Max(2f, ppu * 0.0026f);
+            if (mode == AutoMode.Select)
+            {
+                g.Clear(Color.FromArgb(1, 0, 0, 0));     // 近乎透明，但能接住鼠标点击
+                foreach (var b in s.Balls)
+                {
+                    if (b.Num == 0 || !b.OnTable) continue;
+                    var c = W2S(b.P); bool h = hover >= 0 && s.SnapNums[hover] == b.Num; float r = rpx * (h ? 1.35f : 1.15f);
+                    using (var pen = new Pen(h ? ColPocket : Color.FromArgb(120, 255, 255, 255), h ? lw * 1.6f : lw * 0.7f)) g.DrawEllipse(pen, c.X - r, c.Y - r, 2 * r, 2 * r);
+                }
+                DrawText(hover >= 0 ? "选球模式：单击选定 " + s.SnapNums[hover] + " 号球" : "选球模式：单击要打进的球（F6 或右键取消）", 0.012f, Color.FromArgb(240, 255, 255, 255));
+                return;
+            }
+            int t = mode == AutoMode.Planning ? job.Target : plan.Target;
+            if (plan != null && plan.Sim != null) DrawSim(s, plan.Sim);
+            foreach (var b in s.Balls) if (b.Num == s.SnapNums[t])
+                {
+                    var c = W2S(b.P); float r = rpx * 1.35f;
+                    using (var pen = new Pen(ColPocket, lw * 1.4f)) g.DrawEllipse(pen, c.X - r, c.Y - r, 2 * r, 2 * r);
+                }
+            string txt = mode == AutoMode.Planning ? "正在计算 " + s.SnapNums[t] + " 号球的最佳进球路线 …"
+                : string.Format("{0} 号球：{1}，力度 {2}%", plan.TargetNum, plan.Kind, (int)Math.Round(100.0 * plan.Speed / s.MaxSpeed)) + (mode == AutoMode.Firing ? "　正在自动出杆，请勿移动鼠标 …" : "　F7 自动出杆 · F6 重新选球");
+            DrawText(txt, 0.012f, Color.FromArgb(240, 255, 255, 255));
         }
 
         // ---- 回退：近似几何 ----
@@ -1987,6 +2257,7 @@ namespace PoolOverlay
         {
             try { Native.SetProcessDpiAwareness(2); } catch { try { Native.SetProcessDPIAware(); } catch { } }
             foreach (var a in args) if (a == "--debug") Program.Debug = true;
+            if (args.Length >= 2 && args[0] == "--plantest") { PlanTest.Run(args[1]); return; }
             if (args.Length >= 2 && args[0] == "--selftest")
             {
                 Dbg.File = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "PoolOverlay_debug.log");
