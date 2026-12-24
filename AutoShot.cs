@@ -17,7 +17,7 @@
 // Disclaimer: For educational, research, and offline practice purposes only.
 // Use at your own risk; see README.md / README_EN.md for the full disclaimer.
 //
-// 选球击球模式（v4.0.0）：选定目标球 -> 搜索最佳进球路线 -> 按快捷键自动出杆
+// 选球击球模式（v4.0.0 加入）：选定目标球 -> 搜索最佳进球路线 -> 按快捷键自动出杆
 // - 路线搜索：用游戏自己的物理代码（见 NativePhysics）多线程模拟上千种方向/力度组合，再按稳定性、走位等打分。
 // - 自动出杆：只用模拟鼠标（移动、按住左键往下拉、松开），和手动操作完全一样；不写游戏内存。
 //   游戏的方向由鼠标所在像素决定，力度由拉杆像素数决定，所以松手之前可以用实际杆位再完整模拟一遍，确认会进才出杆。
@@ -114,18 +114,17 @@ namespace PoolOverlay
     sealed unsafe partial class NativePhysics
     {
         public static int Threads = Math.Max(1, Math.Min(Environment.ProcessorCount - 2, 14));
-        sealed class Ctx { public IntPtr W, Body, Holders, Vec; }
+        sealed class Ctx { public IntPtr Blk, W, Vec, Arr, Body, Holders; }
         Ctx NewCtx()
         {
             int n = nBodies;
-            var c = new Ctx { W = Marshal.AllocHGlobal(0xa50), Body = Marshal.AllocHGlobal(n * 0x70), Holders = Marshal.AllocHGlobal(n * 4), Vec = Marshal.AllocHGlobal(0x20 + n * 4) };
-            Native.MoveMemory(c.W, wMem, (UIntPtr)0xa50u);
-            int arr = c.Vec.ToInt32() + 0x20; int* v = (int*)c.Vec, a = (int*)arr, h = (int*)c.Holders;
-            for (int j = 0; j < n; j++) { h[j] = c.Body.ToInt32() + j * 0x70; a[j] = (c.Holders.ToInt32() + 4 * j) ^ j; }
-            v[0] = arr; v[1] = arr + 4 * n; v[2] = arr + 4 * n; v[3] = 0; v[4] = 0;
+            var c = new Ctx { Blk = Marshal.AllocHGlobal(blkSize), Arr = Marshal.AllocHGlobal(n * 4), Body = Marshal.AllocHGlobal(n * 0x70), Holders = Marshal.AllocHGlobal(n * 4) };
+            Native.MoveMemory(c.Blk, blkMem, (UIntPtr)(uint)blkSize);
+            c.W = IntPtr.Add(c.Blk, wMem.ToInt32() - blkMem.ToInt32()); c.Vec = IntPtr.Add(c.Blk, vecMem.ToInt32() - blkMem.ToInt32());
+            FillList(c.Vec, c.Arr, c.Holders, c.Body, n);
             return c;
         }
-        static void FreeCtx(Ctx c) { Marshal.FreeHGlobal(c.W); Marshal.FreeHGlobal(c.Body); Marshal.FreeHGlobal(c.Holders); Marshal.FreeHGlobal(c.Vec); }
+        static void FreeCtx(Ctx c) { Marshal.FreeHGlobal(c.Blk); Marshal.FreeHGlobal(c.Arr); Marshal.FreeHGlobal(c.Body); Marshal.FreeHGlobal(c.Holders); }
 
         // 在整个规划过程中独占引擎
         public void WithLock(Action a) { lock (sync) a(); }
@@ -176,7 +175,7 @@ namespace PoolOverlay
                 s.FirstHit = -1; s.TargetCush = s.CueCush = s.Kiss = 0; s.TargetPocket = s.CuePocket = -1; s.Potted = 0;
                 for (; steps < max; steps++)
                 {
-                    step(c.W, c.Vec);
+                    Tick(c.Blk, c.W, c.Vec);
                     if (s.FirstHit < 0)
                     {
                         int partner = cb[0x18];
@@ -694,6 +693,7 @@ namespace PoolOverlay
             ShotModel.Compute((float)s.AimDir.X, (float)s.AimDir.Z, s.Elev, s.Hx, s.Hy, s.Hz, s.Lift, s.BallR, s.Gap, s.SpinFactor, speed, shot.V, shot.W);
             planner.Eng.Batch(j.Pos, j.Quat, j.CueIdx, j.Target, new[] { shot }, true, null);
             bool ok = shot.Ran && shot.Good && shot.FirstHit == j.Target;
+            if (Program.Debug) { int[] cv = (int[])shot.V.Clone(), cw = (int[])shot.W.Clone(); planner.Eng.ClampVec(cv, 0x80000); planner.Eng.ClampVec(cw, 0x500000); Log("  model v0=" + cv[0] + ",0," + cv[2] + " w0=" + cw[0] + "," + cw[1] + "," + cw[2]); }
             Log(string.Format("  verify ok={0} yaw={1:F6} (plan {2:F6}) E={3:F4} lift={4:F5} hit=({5:F5},{6:F5},{7:F5}) v={8} {9:F3} first={10} pocket={11} cue={12}", ok, s.Yaw, plan.Yaw, s.Elev, s.Lift, s.Hx, s.Hy, s.Hz, speed, 0, shot.FirstHit, shot.TargetPocket, shot.CuePocket));
             if (ok)
             {

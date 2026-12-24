@@ -5,15 +5,15 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/bytedot/poolians-SoWhat)](https://github.com/bytedot/poolians-SoWhat/releases)
 
-An external trajectory overlay for **Pool 2D (Poolians)** powered by the game's native physics engine (currently **v4.0.0**). It reads table state exclusively via `ReadProcessMemory`—no DLL injection, no writing to the game process, and no modification of game files. Solo-practice auto-shot interacts solely via standard simulated mouse input.
+An external trajectory overlay for **Pool 2D (Poolians)** powered by the game's native physics engine (currently **v4.1.0**). It reads table state exclusively via `ReadProcessMemory`—no DLL injection, no writing to the game process, and no modification of game files. Solo-practice auto-shot interacts solely via standard simulated mouse input.
 
 ## Core Features
 
-- **Native Physics Prediction**: Copies the decrypted `game.dll` read-only into the same virtual address in this 32-bit process and runs the game's fixed-point physics stepper (`1/960` s/step) until all balls stop (~15–25 ms per shot). Automatically rebuilds the physics world after a new rack and binds directly to native `msvcrt.dll` for fast, thread-safe parallel simulation.
+- **Native Physics Prediction**: Automatically locates the decrypted `game.dll` table module (both disk-loaded and memory-loaded) and struct layout, copies it read-only into the same virtual address in this 32-bit process, and runs the game's fixed-point physics stepper (`1/960` s/step, supporting both standalone and inlined physics blocks) until all balls stop (~15–25 ms per shot). Automatically rebuilds the physics world after a new rack and binds directly to native `msvcrt.dll` for fast, thread-safe parallel simulation.
 - **Target-Ball Auto-Shot (v4.0.0, Solo Practice Tables Only)**: Press `F6` to click a target ball; a multi-threaded native-physics planner evaluates 2,000–9,000 aim/power candidates (scoring tolerance window, shot simplicity, scratch avoidance, 8-ball safety, next-ball position, and perturbation robustness). Press `F7` to auto-aim, pull back, and re-verify against the live cue state before release.
 - **Full Shot Modeling**: Accurately computes initial velocity and spin for tip offset (English / follow / draw), cue elevation, and automatic obstacle-avoidance cue lifting.
 - **Real-Time & Preview Power**: Predicts live shot power from pullback distance while pulling back the cue; falls back to an adjustable preview power before pullback or in stroke-speed mode.
-- **Smart Visibility & Fallback**: Renders only when the game is foregrounded, the table is visible, and the cue is active. Automatically falls back to an approximate geometric mode (with status shown at the top) if a game update breaks matching or the target address is occupied.
+- **Smart Visibility & Fallback**: Renders only when the game is foregrounded, the table is visible, and the cue is active. Automatically falls back to an approximate geometric mode (with status shown at the top; target-ball auto-shot is disabled in fallback mode) if a game update breaks matching or the target address is occupied.
 
 ## Usage
 
@@ -56,7 +56,10 @@ An external trajectory overlay for **Pool 2D (Poolians)** powered by the game's 
 
 ## Changelog
 
-- **v4.0.0 (2026-12-15)**: Added solo-practice **Target-Ball Auto-Shot** (`F6` route search + `F7` verified mouse-simulated stroke), multi-threaded native physics batch simulation with direct `msvcrt.dll` CRT binding, automatic physics engine rebuild after re-racking, and compatibility verified with the 2026-12-11 game update. See [Releases](https://github.com/bytedot/poolians-SoWhat/releases) for full release notes.
+- **v4.1.0 (2026-12-23)**: Adapted to the 2026-12-23 game update—scans private memory for memory-loaded `game.dll`, supports address-derived pointer-list decoding, auto-probes shifted table struct offsets, and executes the inlined physics step block via a local-copy trampoline. Features and usage remain identical to v4.0.0.
+- **v4.0.0 (2026-12-15)**: Added solo-practice **Target-Ball Auto-Shot** (`F6` route search + `F7` verified mouse-simulated stroke), multi-threaded native physics batch simulation with direct `msvcrt.dll` CRT binding, automatic physics engine rebuild after re-racking, and compatibility verified with the 2026-12-11 game update.
+
+See [Releases](https://github.com/bytedot/poolians-SoWhat/releases) for full release notes.
 
 ## Building from Source
 
@@ -65,7 +68,7 @@ Run `build.bat` (uses Windows' built-in .NET Framework 4 compiler `csc.exe` with
 ## Notes & Disclaimer
 
 - `F6–F10` are registered as global hotkeys while running and will not be received by other applications. If `F6` or `F7` is already taken by another app, a tray notification warns you and you can trigger them from the tray menu instead.
-- If the overlay falls back to approximate mode due to an address conflict, restarting `PoolOverlay.exe` usually resolves it.
+- If the overlay falls back to approximate mode due to an address conflict, restarting `PoolOverlay.exe` usually resolves it. Because the game frequently strengthens protections (packing, RTTI removal, encryption, memory-loaded modules), future game updates may require re-adaptation.
 - Provided **strictly for educational, research, and personal offline practice purposes**. Using assistant tools in online matches may violate the game's Terms of Service (ToS) or anti-cheat policies and risk account penalties; **you assume all risks and responsibilities**.
 - Not affiliated with or endorsed by Poolians / Pool 2D or its developers/publishers. All trademarks and copyrights belong to their respective owners.
 - Provided **"AS IS"**, without warranty of any kind (see Sections 15–16 of [LICENSE](LICENSE)).

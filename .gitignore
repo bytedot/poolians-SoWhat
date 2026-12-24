@@ -2,6 +2,7 @@
 v1/
 v2/
 v3/
+v4.0.0/
 
 # Build artifacts (distributed via GitHub Releases)
 *.exe

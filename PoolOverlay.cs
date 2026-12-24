@@ -17,7 +17,9 @@
 // Disclaimer: For educational, research, and offline practice purposes only.
 // Use at your own risk; see README.md / README_EN.md for the full disclaimer.
 //
-// Pool 2D - Poolians 台球轨迹辅助线 v4.0.0（外部叠加层）
+// Pool 2D - Poolians 台球轨迹辅助线 v4.1.0（外部叠加层）
+// v4.1.0（2026-12-23）：适配 2026-12-23 游戏更新——球桌模块改为从内存加载（不在模块列表里）、指针列表改用地址派生密钥、
+//                     数据位置前移、物理步进被内联进帧更新函数（改为只执行代码副本里的那一块）。
 // v4.0.0（2026-12-15）：选球击球模式——选定目标球后自动搜索最佳进球路线，按快捷键自动出杆（见 AutoShot.cs；仅限单人练习桌）。
 // v3（2026-12-01）：适配 2026-11-30 游戏更新（不再依赖类名/固定偏移）、按新版出杆代码重写击球模型（抬杆/避障抬杆）、
 //                   拉杆时按实际力度预测、只在球桌画面可见时绘制。
@@ -209,6 +211,29 @@ namespace PoolOverlay
             }
             return img;
         }
+        // 私有内存里带 PE 头的映像：base, SizeOfImage, 导出目录 RVA。
+        // 2026-12-23 起游戏把球桌模块直接从内存加载，它不再出现在系统的模块列表里。
+        public List<uint[]> PrivateImages()
+        {
+            var res = new List<uint[]>(); var hdr = new byte[0x400];
+            ulong addr = 0x10000; int mbiSize = Marshal.SizeOf(typeof(Native.MBI));
+            while (addr < 0xFFFF0000UL)
+            {
+                Native.MBI mbi;
+                if (Native.VirtualQueryEx(h, P((uint)addr), out mbi, mbiSize) == 0) break;
+                ulong rb = (uint)mbi.BaseAddress.ToInt32(), rs = (uint)mbi.RegionSize.ToInt32();
+                if (rs == 0) break;
+                if (mbi.State == 0x1000 && mbi.Type == 0x20000 && mbi.BaseAddress == mbi.AllocationBase && Read((uint)rb, hdr, hdr.Length) && hdr[0] == 0x4D && hdr[1] == 0x5A)
+                {
+                    int nt = BitConverter.ToInt32(hdr, 0x3c);
+                    if (nt > 0 && nt < 0x300 && BitConverter.ToUInt32(hdr, nt) == 0x4550 && BitConverter.ToUInt16(hdr, nt + 4) == 0x14c)
+                        res.Add(new uint[] { (uint)rb, BitConverter.ToUInt32(hdr, nt + 0x50), BitConverter.ToUInt32(hdr, nt + 0x78) });
+                }
+                addr = rb + rs;
+            }
+            return res;
+        }
+
         public List<uint> ScanDword(uint value, int max)
         {
             var res = new List<uint>();
@@ -285,9 +310,14 @@ namespace PoolOverlay
     class GameReader : IDisposable
     {
         // 球桌对象（CBilliardApp）内的偏移。2026-11-30 的游戏更新去掉了游戏类的类型信息(RTTI)，
-        // 数据布局没变，所以改为按数据特征定位：世界物理参数块(app+0x2790)里的定点数常量、
-        // 摄像机与视口互相指向、每个球对象的实体挂在自己的场景节点上。
-        public const uint OffCam = 0x1d0, OffW = 0x2790, OffBallBeg = 0x2664, OffBallEnd = 0x2668, OffBallKey = 0x2674;
+        // 所以改为按数据特征定位：世界物理参数块里的定点数常量、摄像机与视口互相指向、每个球对象的实体挂在自己的场景节点上。
+        public const uint OffCam = 0x1d0;
+        // 以下几项随游戏版本变化（2026-12-23 的更新把它们前移了 0xC～0x10），连接时自动探测：
+        // 世界物理参数块、球对象列表、刚体列表在球桌对象里的位置，以及指针列表的密钥来源
+        public uint OffW = 0x2780, OffBalls = 0x2658, OffBodies = 0x2098;
+        public bool AddrKey = true;           // true：密钥由列表自身的地址算出（2026-12-23 起）；false：密钥存在列表后面 +0x10 处
+        public uint OffSnap { get { return OffW + 0xb2c; } }     // 定点数快照（球数、位置、+0x124 起是朝向）
+        static readonly uint[][] KnownLayouts = { new uint[] { 0x2780, 0x2658, 0x2098, 1 }, new uint[] { 0x2790, 0x2664, 0x2098, 0 } };
         public Mem M;
         public uint App, CueMove, CueBall, VtApp, GameDllBase;
         public int GameDllSize;
@@ -301,7 +331,13 @@ namespace PoolOverlay
         volatile bool scanning;
         DateTime nextScan = DateTime.MinValue;
 
-        public bool InGame(uint a) { return GameDllBase != 0 && a >= GameDllBase && a - GameDllBase < (uint)GameDllSize; }
+        List<uint[]> gameMods = new List<uint[]>();   // 候选的球桌模块：从内存加载时可能残留不止一份，找到球桌对象后才确定用哪一份
+        public bool InGame(uint a)
+        {
+            if (GameDllBase != 0) return a >= GameDllBase && a - GameDllBase < (uint)GameDllSize;
+            foreach (uint[] g in gameMods) if (a >= g[0] && a - g[0] < g[1]) return true;
+            return false;
+        }
 
         // allowScan：游戏在前台时才做（耗时的）全内存查找
         public void Tick(bool allowScan)
@@ -356,17 +392,32 @@ namespace PoolOverlay
                     mods[pm.ModuleName] = new uint[] { (uint)pm.BaseAddress.ToInt32(), (uint)pm.ModuleMemorySize };
             }
             catch { }
-            uint[] gm;
-            if (!mods.TryGetValue("game.dll", out gm)) { Status = "未在球桌中（game.dll 未加载）"; FailCount = 0; return; }
-            GameDllBase = gm[0]; GameDllSize = (int)gm[1]; Modules = mods;
+            uint[] gm; var cands = new List<uint[]>();
+            if (mods.TryGetValue("game.dll", out gm)) cands.Add(gm); else cands = FindMemoryModules(m);
+            if (cands.Count == 0) { Status = "未在球桌中（球桌模块未加载）"; FailCount = 0; return; }
+            gameMods = cands; GameDllBase = 0; Modules = mods;
             Status = "正在查找球桌对象 …";
             uint app = FindApp(m);
             if (app == 0) { FailCount++; Status = "未找到球桌对象（请进入球桌）"; return; }
             FailCount = 0;
             VtApp = m.U32(app);
+            foreach (uint[] g in cands) if (VtApp >= g[0] && VtApp - g[0] < g[1]) { GameDllBase = g[0]; GameDllSize = (int)g[1]; }
             CueMove = FindCueMove(m, app);
             App = app;
             Status = "已连接";
+        }
+
+        // 从内存加载的球桌模块：私有内存里的 PE 映像，导出名仍是 game.dll
+        List<uint[]> FindMemoryModules(Mem m)
+        {
+            var res = new List<uint[]>();
+            foreach (uint[] im in m.PrivateImages())
+            {
+                if (im[2] == 0 || im[1] < 0x100000) continue;
+                byte[] nm = m.Bytes(im[0] + m.U32(im[0] + im[2] + 12), 9);
+                if (nm != null && Encoding.ASCII.GetString(nm).ToLowerInvariant() == "game.dll\0") res.Add(new uint[] { im[0], im[1] });
+            }
+            return res;
         }
 
         // 世界物理参数块（Q19 定点数）：+0x0C = 1.0，+0x14 = 球半径，+0x20/+0x24 = 台面半长/半宽
@@ -380,10 +431,46 @@ namespace PoolOverlay
                 if (wb == null) continue;
                 int r = BitConverter.ToInt32(wb, 0x14), hl = BitConverter.ToInt32(wb, 0x20), hw = BitConverter.ToInt32(wb, 0x24);
                 if (r < 0.01 * Q || r > 0.1 * Q || hl < 0.3 * Q || hl > 3 * Q || hw < 0.2 * Q || hw > 2 * Q) continue;
-                uint app = w - OffW;
-                if (ValidAppFull(m, app)) return app;
+                if (TryLayout(m, w)) return w - OffW;
             }
             return 0;
+        }
+
+        // 确定参数块在球桌对象里的位置和两个指针列表：先试已知的布局，都不对再在附近搜索
+        bool TryLayout(Mem m, uint w)
+        {
+            uint sW = OffW, sB = OffBalls, sP = OffBodies; bool sK = AddrKey;
+            foreach (uint[] l in KnownLayouts)
+            {
+                OffW = l[0]; OffBalls = l[1]; OffBodies = l[2]; AddrKey = l[3] != 0;
+                if (ValidAppFull(m, w - OffW) && BodiesOk(m, w - OffW)) return true;
+            }
+            for (uint ow = 0x2600; ow <= 0x2900; ow += 4)
+            {
+                uint app = w - ow, cam = m.U32(app + OffCam);
+                if (!InGame(m.U32(app)) || cam < 0x10000 || m.U32(m.U32(cam + 0x4d0) + 4) != cam) continue;
+                OffW = ow;
+                for (int k = 1; k >= 0; k--)
+                    for (uint ob = ow - 0x200; ob < ow; ob += 4)
+                    {
+                        OffBalls = ob; AddrKey = k != 0;
+                        if (!ValidAppFull(m, app)) continue;
+                        for (uint op = 0x2000; op < 0x2200; op += 4) { OffBodies = op; if (BodiesOk(m, app)) return true; }
+                    }
+            }
+            OffW = sW; OffBalls = sB; OffBodies = sP; AddrKey = sK;
+            return false;
+        }
+
+        // 刚体列表：个数与球相同，且每个刚体都是某个球的 +0x78
+        bool BodiesOk(Mem m, uint app)
+        {
+            int n = BallCount(m, app);
+            if (n == 0 || ListCount(m, app + OffBodies) != n) return false;
+            var set = new HashSet<uint>();
+            for (int i = 0; i < n; i++) set.Add(m.U32(DecodeBall(m, app, i) + 0x78));
+            for (int j = 0; j < n; j++) if (!set.Contains(ListItem(m, app + OffBodies, j))) return false;
+            return true;
         }
 
         // 完整结构校验（只在查找时做）
@@ -469,18 +556,20 @@ namespace PoolOverlay
             return Native.IsWindow(w) ? w : IntPtr.Zero;
         }
 
-        static int BallCount(Mem m, uint app)
+        // 加密的指针列表：{首, 尾, 容量}，第 i 项解出来是“指向对象指针的指针”
+        public int ListCount(Mem m, uint vec)
         {
-            uint vb = m.U32(app + OffBallBeg), ve = m.U32(app + OffBallEnd);
+            uint vb = m.U32(vec), ve = m.U32(vec + 4);
             if (vb == 0 || ve <= vb || (ve - vb) % 4 != 0 || (ve - vb) / 4 > 40) return 0;
             return (int)((ve - vb) / 4);
         }
-
-        static uint DecodeBall(Mem m, uint app, int i)
+        public uint ListItem(Mem m, uint vec, int i)
         {
-            uint vb = m.U32(app + OffBallBeg), key = m.U32(app + OffBallKey);
-            return m.U32(m.U32(vb + (uint)(4 * i)) ^ (uint)i ^ key);
+            uint key = AddrKey ? (((vec >> 8) ^ vec) >> 4) ^ vec : m.U32(vec + 0x10);
+            return m.U32(m.U32(m.U32(vec) + (uint)(4 * i)) ^ (uint)i ^ key);
         }
+        int BallCount(Mem m, uint app) { return ListCount(m, app + OffBalls); }
+        uint DecodeBall(Mem m, uint app, int i) { return ListItem(m, app + OffBalls, i); }
         public uint DecodeBall(uint app, int i) { return DecodeBall(M, app, i); }
 
         public GameState Read()
@@ -498,23 +587,21 @@ namespace PoolOverlay
             if (s.View == null || s.Proj == null || s.VpW <= 0 || s.VpH <= 0) return s;
             s.Render = RenderWindow(m, app, vp, s.VpW, s.VpH);
 
-            uint vb = 0, key = 0;
             if (ptrApp != app || DateTime.Now >= ptrRefresh)
             {
-                vb = m.U32(app + OffBallBeg); uint ve = m.U32(app + OffBallEnd); key = m.U32(app + OffBallKey);
-                int cnt = (int)((ve - vb) / 4);
-                if (cnt <= 0 || cnt > 40) return s;
+                int cnt = BallCount(m, app);
+                if (cnt <= 0) return s;
                 ptrBall = new uint[cnt]; ptrNode = new uint[cnt]; ptrEnt = new uint[cnt]; ptrNum = new int[cnt]; ptrRad = new float[cnt];
                 for (int i = 0; i < cnt; i++)
                 {
-                    uint bl = m.U32(m.U32(vb + (uint)(4 * i)) ^ (uint)i ^ key);
+                    uint bl = DecodeBall(m, app, i);
                     ptrBall[i] = bl;
                     if (bl == 0 || !InGame(m.U32(bl))) { ptrBall[i] = 0; continue; }
                     ptrNode[i] = m.U32(bl + 0x28); ptrEnt[i] = m.U32(bl + 0x30); ptrNum[i] = (int)m.U32(bl + 0x3c); ptrRad[i] = m.F32(bl + 0x40);
                 }
                 ulong bs = 14695981039346656037UL;
                 for (int i = 0; i < cnt; i++) { bs = (bs ^ ptrBall[i]) * 1099511628211UL; if (ptrBall[i] != 0) bs = (bs ^ m.U32(ptrBall[i] + 0x78)) * 1099511628211UL; }
-                uint bv0 = m.U32(app + 0x2098), bv1 = m.U32(app + 0x209c); byte[] bv = bv1 > bv0 && bv1 - bv0 <= 256 ? m.Bytes(bv0, (int)(bv1 - bv0)) : null;
+                uint bv0 = m.U32(app + OffBodies), bv1 = m.U32(app + OffBodies + 4); byte[] bv = bv1 > bv0 && bv1 - bv0 <= 256 ? m.Bytes(bv0, (int)(bv1 - bv0)) : null;
                 if (bv != null) foreach (byte x1 in bv) bs = (bs ^ x1) * 1099511628211UL;
                 BodySig = bs;
                 ptrApp = app; ptrRefresh = DateTime.Now.AddSeconds(2);
@@ -547,10 +634,10 @@ namespace PoolOverlay
                 s.CueVisible = m.U8(cent + 0x31) != 0 && s.AimDir.Len > 0.5;
             }
             // 定点数快照（游戏发球命令就是从这里取的）
-            int sn = m.I32(app + 0x32bc);
+            int sn = m.I32(app + OffSnap);
             if (sn > 0 && sn <= 32 && sn == n)
             {
-                byte[] pb = m.Bytes(app + 0x32c0, 12 * sn), qb = m.Bytes(app + 0x33e0, 16 * sn);
+                byte[] pb = m.Bytes(app + OffSnap + 4, 12 * sn), qb = m.Bytes(app + OffSnap + 0x124, 16 * sn);
                 if (pb != null && qb != null)
                 {
                     s.SnapN = sn;
@@ -772,6 +859,9 @@ namespace PoolOverlay
         public bool Ready;
         public string Error = "";
         public uint Base, RvaStep, RvaClamp;
+        // 2026-12-23 起物理步进被内联进了每帧更新函数：没有独立函数可调用，改为在本进程的代码副本里只执行那一块代码
+        // （跳板搭好栈帧后跳到块的入口，块的出口改成跳回跳板）
+        bool inlineMode; int rvaEntry, rvaExit, slotThis, slotVec; uint iOffW, iOffBodies;
         int size;
         readonly object sync = new object();
         IntPtr img, thunks;
@@ -786,6 +876,7 @@ namespace PoolOverlay
 
         // 世界数据（本进程内的副本）
         IntPtr wMem, cushMem, pockMem, cushVec, pockVec, bodyMem, holders, vecMem;
+        IntPtr blkMem, arrMem; int blkSize;     // 伪造的球桌对象（内含世界参数块和刚体列表头）、刚体列表的表项
         int nBodies;
         byte[][] bodyTemplate;      // CBall 顺序
         int[] stepOrderToBall;      // 游戏物理向量顺序 -> CBall 下标
@@ -830,6 +921,45 @@ namespace PoolOverlay
                 res.Add(new[] { BitConverter.ToInt32(im, o + 12), BitConverter.ToInt32(im, o + 8), BitConverter.ToInt32(im, o + 36) });   // VA, 大小, 属性
             }
             return res;
+        }
+
+        // 带通配符（-1）的字节特征搜索
+        static int FindPat(byte[] im, int lo, int hi, int[] pat)
+        {
+            int last = Math.Min(hi, im.Length) - pat.Length;
+            for (int i = Math.Max(0, lo); i <= last; i++)
+            {
+                int k = 0;
+                while (k < pat.Length && (pat[k] < 0 || im[i + k] == pat[k])) k++;
+                if (k == pat.Length) return i;
+            }
+            return -1;
+        }
+
+        // 内联的物理块：
+        //   入口  mov ebx,[esp+a] ; mov eax,[ebx+W+14h] ; mov ecx,[ebx+W+44h] ; add ebx,W      （紧跟在“解密全部刚体坐标”的循环后）
+        //   之前  lea esi,[ebx+刚体列表] ... mov [esp+b],esi
+        //   出口  mov edi,[esp+b] ; mov ecx,[edi+4] ; sub ecx,[edi] ; xor eax,eax ; sar ecx,2  （“重新加密坐标”的循环开头）
+        bool FindInline(byte[] im, int lo, int hi)
+        {
+            int k1 = IndexOf(im, SigStepK1, lo, hi), k2 = IndexOf(im, SigStepK2, lo, hi);
+            if (k1 < 0 || k2 < 0) return false;
+            int[] pe = { 0x8B, 0x5C, 0x24, -1, 0x8B, 0x83, -1, -1, -1, -1, 0x8B, 0x8B, -1, -1, -1, -1, 0x81, 0xC3, -1, -1, -1, -1 };
+            int e = -1;
+            for (int p = FindPat(im, Math.Max(lo, k1 - 0x600), k1, pe); p >= 0; p = FindPat(im, p + 1, k1, pe)) e = p;
+            if (e < 0) return false;
+            uint w = BitConverter.ToUInt32(im, e + 18);
+            if (BitConverter.ToUInt32(im, e + 6) != w + 0x14 || BitConverter.ToUInt32(im, e + 12) != w + 0x44 || w < 0x1000 || w > 0x8000) return false;
+            int lea = FindPat(im, e - 0xc0, e, new[] { 0x8D, 0xB3, -1, -1, -1, -1 });
+            if (lea < 0) return false;
+            int sv = FindPat(im, lea, e, new[] { 0x89, 0x74, 0x24, -1 });
+            if (sv < 0) return false;
+            uint ob = BitConverter.ToUInt32(im, lea + 2);
+            if (ob < 0x100 || ob > 0x8000) return false;
+            int x = FindPat(im, k2, Math.Min(hi, k2 + 0x1800), new[] { 0x8B, 0x7C, 0x24, im[sv + 3], 0x8B, 0x4F, 0x04, 0x2B, 0x0F, 0x33, 0xC0, 0xC1, 0xF9, 0x02 });
+            if (x < 0) return false;
+            rvaEntry = e; rvaExit = x; slotThis = im[e + 3]; slotVec = im[sv + 3]; iOffW = w; iOffBodies = ob;
+            return slotThis < 0x80 && slotVec < 0x80;
         }
 
         static bool IsStep(byte[] im, int f, int hi)
@@ -957,8 +1087,9 @@ namespace PoolOverlay
                     if ((sc[2] & 0x20000000) != 0) { codeLo = sc[0]; codeHi = Math.Min(image.Length, sc[0] + sc[1]); break; }
                 if (codeLo <= 0) { Error = "无法解析 game.dll"; return false; }
                 int rStep = FindStep(image, codeLo, codeHi), rClamp = FindClamp(image, codeLo, codeHi);
-                Dbg.Log(string.Format("step rva {0:X} clamp rva {1:X}", rStep, rClamp));
-                if (rStep < 0 || rClamp < 0) { Error = "当前游戏版本中找不到物理函数"; return false; }
+                inlineMode = rStep < 0 && FindInline(image, codeLo, codeHi);
+                Dbg.Log(string.Format("step rva {0:X} clamp rva {1:X} inline={2} entry {3:X} exit {4:X} slots {5:X}/{6:X} offW {7:X} offBodies {8:X}", rStep, rClamp, inlineMode, rvaEntry, rvaExit, slotThis, slotVec, iOffW, iOffBodies));
+                if ((rStep < 0 && !inlineMode) || rClamp < 0) { Error = "当前游戏版本中找不到物理函数"; return false; }
                 var slots = FindCrtSlots(m, image, secs, mods);
                 if (!slots.ContainsKey(CRT_NEW) || !slots.ContainsKey(CRT_DEL) || !slots.ContainsKey(CRT_MOVE))
                 { Error = "找不到物理代码用到的运行库函数"; return false; }
@@ -992,14 +1123,45 @@ namespace PoolOverlay
                 thunks = Native.VirtualAlloc(IntPtr.Zero, (UIntPtr)0x1000u, 0x3000, 0x40);
                 uint t = (uint)thunks.ToInt32();
                 var code = new List<byte>();
-                // StepThunk @0: push ebp,ebx,esi,edi; mov ebx,[esp+14h]; push [esp+18h]; call STEP; pop edi,esi,ebx,ebp; ret
-                code.AddRange(new byte[] { 0x55, 0x53, 0x56, 0x57, 0x8B, 0x5C, 0x24, 0x14, 0xFF, 0x74, 0x24, 0x18, 0xE8 });
-                code.AddRange(BitConverter.GetBytes((int)(gBase + RvaStep - (t + 17))));
-                code.AddRange(new byte[] { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 });
-                while (code.Count < 32) code.Add(0xCC);
-                // ClampThunk @32: mov eax,[esp+14h]
+                if (!inlineMode)
+                {
+                    // StepThunk @0: push ebp,ebx,esi,edi; mov ebx,[esp+14h]; push [esp+18h]; call STEP; pop edi,esi,ebx,ebp; ret
+                    code.AddRange(new byte[] { 0x55, 0x53, 0x56, 0x57, 0x8B, 0x5C, 0x24, 0x14, 0xFF, 0x74, 0x24, 0x18, 0xE8 });
+                    code.AddRange(BitConverter.GetBytes((int)(gBase + RvaStep - (t + 17))));
+                    code.AddRange(new byte[] { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 });
+                }
+                else
+                {
+                    // TickThunk @0 (cdecl, 参数 = 伪造的球桌对象):
+                    //   push ebp; mov ebp,esp; push ebx,esi,edi; and esp,-8; sub esp,0A00h      （原函数的栈帧约 840h 字节）
+                    //   mov eax,[ebp+8]; mov [esp+a],eax; lea esi,[eax+刚体列表]; mov [esp+b],esi; jmp 入口
+                    // @37 出口: lea esp,[ebp-12]; pop edi,esi,ebx,ebp; ret
+                    code.AddRange(new byte[] { 0x55, 0x8B, 0xEC, 0x53, 0x56, 0x57, 0x83, 0xE4, 0xF8, 0x81, 0xEC, 0x00, 0x0A, 0x00, 0x00, 0x8B, 0x45, 0x08, 0x89, 0x44, 0x24, (byte)slotThis, 0x8D, 0xB0 });
+                    code.AddRange(BitConverter.GetBytes(iOffBodies));
+                    code.AddRange(new byte[] { 0x89, 0x74, 0x24, (byte)slotVec, 0xE9 });
+                    code.AddRange(BitConverter.GetBytes((int)(gBase + (uint)rvaEntry - (t + 37))));
+                    code.AddRange(new byte[] { 0x8D, 0x65, 0xF4, 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 });
+                    // 在本进程的代码副本里把块的出口改成跳回跳板；“列表过长”的报错路径也一样处理
+                    var exits = new List<int> { rvaExit };
+                    List<int> le;
+                    if (slots.TryGetValue(CRT_LENERR, out le))
+                        foreach (int o in le)
+                        {
+                            byte[] a = BitConverter.GetBytes(gBase + (uint)o);
+                            int q = FindPat(image, rvaExit, Math.Min(codeHi, rvaExit + 0x1000), new[] { 0x68, -1, -1, -1, -1, 0xFF, 0x15, a[0], a[1], a[2], a[3] });
+                            if (q >= 0) exits.Add(q);
+                        }
+                    foreach (int x in exits)
+                    {
+                        Marshal.WriteByte(P(gBase + (uint)x), 0xE9);
+                        Marshal.WriteInt32(P(gBase + (uint)x + 1), (int)(t + 37 - (gBase + (uint)x + 5)));
+                    }
+                    Dbg.Log("inline exits patched: " + string.Join(",", exits.ConvertAll(x => x.ToString("X")).ToArray()));
+                }
+                while (code.Count < 64) code.Add(0xCC);
+                // ClampThunk @64: mov eax,[esp+14h]
                 code.AddRange(new byte[] { 0x55, 0x53, 0x56, 0x57, 0x8B, 0x44, 0x24, 0x14, 0xFF, 0x74, 0x24, 0x18, 0xE8 });
-                code.AddRange(BitConverter.GetBytes((int)(gBase + RvaClamp - (t + 32 + 17))));
+                code.AddRange(BitConverter.GetBytes((int)(gBase + RvaClamp - (t + 64 + 17))));
                 code.AddRange(new byte[] { 0x5F, 0x5E, 0x5B, 0x5D, 0xC3 });
                 for (int k = 0; k < CrtMath.Length; k++)
                 {
@@ -1011,7 +1173,7 @@ namespace PoolOverlay
                 Marshal.Copy(code.ToArray(), 0, thunks, code.Count);
                 Native.FlushInstructionCache(Native.GetCurrentProcess(), img, (UIntPtr)(uint)gSize);
                 step = (StepDel)Marshal.GetDelegateForFunctionPointer(thunks, typeof(StepDel));
-                clamp = (ClampDel)Marshal.GetDelegateForFunctionPointer(IntPtr.Add(thunks, 32), typeof(ClampDel));
+                clamp = (ClampDel)Marshal.GetDelegateForFunctionPointer(IntPtr.Add(thunks, 64), typeof(ClampDel));
                 Ready = true; Dbg.Log("thunks at " + t.ToString("X"));
                 return true;
             }
@@ -1019,17 +1181,22 @@ namespace PoolOverlay
         }
 
         // 复制世界参数、库边、袋口、刚体模板
-        public bool BuildWorld(Mem m, uint app, GameReader gr) { lock (sync) return BuildWorldLocked(m, app); }
-        bool BuildWorldLocked(Mem m, uint app)
+        public bool BuildWorld(Mem m, uint app, GameReader gr) { lock (sync) return BuildWorldLocked(m, app, gr); }
+        bool BuildWorldLocked(Mem m, uint app, GameReader gr)
         {
             FreeWorld();
-            uint W = app + 0x2790;
+            uint W = app + gr.OffW;
             byte[] wb = m.Bytes(W, 0xa48);
             if (wb == null) return false;
             uint cv = m.U32(W + 0xa28), ce = m.U32(W + 0xa2c), pv = m.U32(W + 0xa38), pe = m.U32(W + 0xa3c);
             int nc = (int)((ce - cv) / 4), np = (int)((pe - pv) / 4);
             if (nc <= 0 || nc > 64 || np <= 0 || np > 16) return false;
-            wMem = Marshal.AllocHGlobal(0xa50);
+            // 一整块“伪造的球桌对象”：内联模式下代码按 this+偏移 访问参数块和刚体列表；旧模式下两者只是恰好放在同一块里
+            uint oW = inlineMode ? iOffW : 0, oV = inlineMode ? iOffBodies : 0xa60;
+            blkSize = (int)Math.Max(oW + 0xa50, oV + 0x20) + 0x20;
+            blkMem = Marshal.AllocHGlobal(blkSize);
+            for (int i = 0; i < blkSize; i += 4) Marshal.WriteInt32(blkMem, i, 0);
+            wMem = IntPtr.Add(blkMem, (int)oW); vecMem = IntPtr.Add(blkMem, (int)oV);
             Marshal.Copy(wb, 0, wMem, wb.Length);
             cushMem = Marshal.AllocHGlobal(nc * 0x80); cushVec = Marshal.AllocHGlobal(nc * 4);
             for (int i = 0; i < nc; i++)
@@ -1053,26 +1220,24 @@ namespace PoolOverlay
             Marshal.WriteInt32(wMem, 0x50, 0); Marshal.WriteInt32(wMem, 0x54, 0); Marshal.WriteInt32(wMem, 0x58, 0);
             Marshal.WriteByte(wMem, 0x60, 0);   // 不记录碰撞事件（音效）
             // 刚体：CBall 顺序的模板 + 游戏物理向量顺序
-            uint vb = m.U32(app + 0x2664), ve = m.U32(app + 0x2668), key = m.U32(app + 0x2674);
-            int n = (int)((ve - vb) / 4);
+            int n = gr.ListCount(m, app + gr.OffBalls);
             if (n <= 0 || n > 32) return false;
             var bodyAddr = new uint[n];
             bodyTemplate = new byte[n][];
             for (int i = 0; i < n; i++)
             {
-                uint cb = m.U32(m.U32(vb + (uint)(4 * i)) ^ (uint)i ^ key);
+                uint cb = gr.ListItem(m, app + gr.OffBalls, i);
                 bodyAddr[i] = m.U32(cb + 0x78);
                 bodyTemplate[i] = m.Bytes(bodyAddr[i], 0x68);
                 if (bodyTemplate[i] == null) return false;
             }
-            uint pb0 = m.U32(app + 0x2098), pb1 = m.U32(app + 0x209c), pkey = m.U32(app + 0x20a8);
-            int pn = (int)((pb1 - pb0) / 4);
+            int pn = gr.ListCount(m, app + gr.OffBodies);
             stepOrderToBall = new int[n];
             if (pn == n)
             {
                 for (int j = 0; j < n; j++)
                 {
-                    uint body = m.U32(m.U32(pb0 + (uint)(4 * j)) ^ (uint)j ^ pkey);
+                    uint body = gr.ListItem(m, app + gr.OffBodies, j);
                     int ci = Array.IndexOf(bodyAddr, body);
                     if (ci < 0) { for (int k = 0; k < n; k++) stepOrderToBall[k] = k; break; }
                     stepOrderToBall[j] = ci;
@@ -1082,18 +1247,23 @@ namespace PoolOverlay
             nBodies = n;
             bodyMem = Marshal.AllocHGlobal(n * 0x70);
             holders = Marshal.AllocHGlobal(n * 4);
-            vecMem = Marshal.AllocHGlobal(0x20 + n * 4);
-            IntPtr arr = IntPtr.Add(vecMem, 0x20);
-            for (int j = 0; j < n; j++)
-            {
-                Marshal.WriteIntPtr(holders, j * 4, IntPtr.Add(bodyMem, j * 0x70));
-                Marshal.WriteInt32(arr, j * 4, IntPtr.Add(holders, j * 4).ToInt32() ^ j);
-            }
-            Marshal.WriteIntPtr(vecMem, 0, arr); Marshal.WriteIntPtr(vecMem, 4, IntPtr.Add(arr, n * 4)); Marshal.WriteIntPtr(vecMem, 8, IntPtr.Add(arr, n * 4));
-            Marshal.WriteInt32(vecMem, 12, 0); Marshal.WriteInt32(vecMem, 16, 0);
+            arrMem = Marshal.AllocHGlobal(n * 4);
+            FillList(vecMem, arrMem, holders, bodyMem, n);
             WorldApp = app; Dbg.Log("world built n=" + n + " cushions=" + nc + " pockets=" + np);
             return true;
         }
+
+        // 刚体列表：表项 = “指向刚体指针的指针” 异或 下标 异或 密钥（新版密钥由列表头自身的地址算出，旧版密钥为 0）
+        void FillList(IntPtr vec, IntPtr arr, IntPtr hold, IntPtr body, int n)
+        {
+            int* v = (int*)vec, a = (int*)arr, h = (int*)hold; uint va = (uint)vec.ToInt32();
+            int key = inlineMode ? (int)(va ^ (((va >> 8) ^ va) >> 4)) : 0;
+            for (int j = 0; j < n; j++) { h[j] = body.ToInt32() + j * 0x70; a[j] = (hold.ToInt32() + 4 * j) ^ j ^ key; }
+            v[0] = arr.ToInt32(); v[1] = v[2] = arr.ToInt32() + 4 * n;
+            if (!inlineMode) { v[3] = 0; v[4] = 0; }
+        }
+        // 执行一步物理：内联模式传伪造的球桌对象，旧模式传参数块和刚体列表
+        void Tick(IntPtr blk, IntPtr w, IntPtr vec) { if (inlineMode) step(blk, IntPtr.Zero); else step(w, vec); }
 
         public bool HasWorld { get { return wMem != IntPtr.Zero && nBodies > 0; } }
         public int BodyCount { get { return nBodies; } }
@@ -1171,7 +1341,7 @@ namespace PoolOverlay
                 Dbg.Log("sim start");
                 for (; steps < maxSteps; steps++)
                 {
-                    step(wMem, vecMem);
+                    Tick(blkMem, wMem, vecMem);
 
                     if (!res.HasGhost && cueJ >= 0)
                     {
@@ -1236,9 +1406,9 @@ namespace PoolOverlay
 
         void FreeWorld()
         {
-            foreach (IntPtr p in new[] { wMem, cushMem, pockMem, cushVec, pockVec, bodyMem, holders, vecMem })
+            foreach (IntPtr p in new[] { blkMem, arrMem, cushMem, pockMem, cushVec, pockVec, bodyMem, holders })
                 if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
-            wMem = cushMem = pockMem = cushVec = pockVec = bodyMem = holders = vecMem = IntPtr.Zero;
+            wMem = cushMem = pockMem = cushVec = pockVec = bodyMem = holders = vecMem = blkMem = arrMem = IntPtr.Zero;
             nBodies = 0; WorldApp = 0;
         }
 
@@ -1471,7 +1641,7 @@ namespace PoolOverlay
             memDC = Native.CreateCompatibleDC(screenDC);
             predictor = new Predictor(engine); planner = new Planner(engine); shooter = new AutoShooter(reader, planner);
             timer.Start();
-            tray.ShowBalloonTip(3000, "台球轨迹辅助线 v4.0.0", "已启动。F6 选球并计算最佳进球路线，F7 自动出杆（仅限单人练习桌）。F9/F10 调预览力度，F8 显示/隐藏。" + (hk ? "" : "注意：F6/F7 被其他程序占用，请改用托盘菜单。"), ToolTipIcon.Info);
+            tray.ShowBalloonTip(3000, "台球轨迹辅助线 v4.1.0", "已启动。F6 选球并计算最佳进球路线，F7 自动出杆（仅限单人练习桌）。F9/F10 调预览力度，F8 显示/隐藏。" + (hk ? "" : "注意：F6/F7 被其他程序占用，请改用托盘菜单。"), ToolTipIcon.Info);
         }
 
         protected override void WndProc(ref Message m)
